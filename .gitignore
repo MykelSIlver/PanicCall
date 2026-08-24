@@ -18,6 +18,12 @@ client/Makefile
 client/harbour-paniccall
 client/.qmake.stash
 client/tools/sim_peer_drop.py
+client/documentation.list
+client/translations/*.qm
+client/daemon/*.o
+client/daemon/moc_*.cpp
+client/daemon/Makefile
+client/daemon/harbour-paniccall-daemon
 
 # Android build artifacts
 client-android/.gradle/
