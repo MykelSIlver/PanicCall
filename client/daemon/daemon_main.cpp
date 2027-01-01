@@ -116,14 +116,41 @@ int main(int argc, char *argv[])
     // targets). The emulator never suspends, so its absence there is fine.
 #ifdef HAVE_KEEPALIVE
     BackgroundActivity *act = new BackgroundActivity(&app);
+    QTimer awakeLimit;
+    awakeLimit.setSingleShot(true);
+    awakeLimit.setInterval(20 * 1000);
     act->setWakeupFrequency(BackgroundActivity::TwoAndHalfMinutes);
     QObject::connect(act, &BackgroundActivity::running, &engine, [&, act]() {
         ++wakeups;
-        engine.sendKeepalivePing();
         qWarning().nospace() << "METRIC wakeup n=" << wakeups;
-        act->wait();                    // schedule the next wakeup
+        // Stay awake until the relay answers, but never longer than this:
+        // without coverage we must not drain the battery by retrying.
+        awakeLimit.start();
+        engine.checkConnection();
     });
-    act->wait();
+    QObject::connect(&awakeLimit, &QTimer::timeout, act, [act]() { act->wait(); });
+    QObject::connect(&engine, &CallEngine::connectionHealthy, act, [&, act]() {
+        if (act->isRunning()) {
+            awakeLimit.stop();
+            act->wait();                // schedule the next wakeup
+        }
+    });
+    // Losing a working connection: hold the device awake for the retry,
+    // whose timer would otherwise freeze in suspend. Only on that edge, so
+    // repeated failures fall back to the periodic wakeups. Queued, because
+    // the engine is still inside its disconnect handling here.
+    bool wasOnline = false;
+    QObject::connect(&engine, &CallEngine::stateChanged, act, [&, act]() {
+        const QString s = engine.state();
+        if (s == QLatin1String("disconnected") && wasOnline) {
+            wasOnline = false;
+            act->run();
+        } else if (s != QLatin1String("connecting")
+                   && s != QLatin1String("disconnected")) {
+            wasOnline = true;
+        }
+    }, Qt::QueuedConnection);
+    act->run();                         // startup counts as a retry, too
     qWarning() << "paniccall-daemon: KeepAlive active (2.5 min wakeups)";
 #else
     qWarning() << "paniccall-daemon: built without KeepAlive"

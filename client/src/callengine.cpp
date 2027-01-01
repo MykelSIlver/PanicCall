@@ -1,5 +1,6 @@
 #include "callengine.h"
 
+#include <QDateTime>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QUrl>
@@ -14,6 +15,13 @@
 namespace {
 const int kProtoVersion = 1;
 const int kBackoffMs[] = { 1000, 2000, 5000 };   // then stays at 5000
+// QWebSocket has no connect timeout of its own: after a network change an
+// attempt can sit in SYN retries for over two minutes, unreachable.
+const int kConnectTimeoutMs = 10000;
+// A link that dies silently (wifi switch, NAT timeout) is otherwise only
+// noticed when TCP gives up, which can take ~15 minutes.
+const int kPingIntervalMs = 30000;
+const int kPongTimeoutMs = 10000;
 const quint8 kFrameAudio = 0x01;
 const int kHeaderLen = 7;
 // Frames to accumulate before playback starts (~80ms at 20ms/frame).
@@ -74,6 +82,8 @@ CallEngine::CallEngine(QObject *parent)
     , m_blipStep(0)
     , m_blipKind(BlipKind::Online)
 {
+    m_connectStartMs = 0;
+    m_pingSentMs = 0;
     connect(&m_ws, &QWebSocket::connected, this, &CallEngine::onConnected);
     connect(&m_ws, &QWebSocket::disconnected, this, &CallEngine::onDisconnected);
     connect(&m_ws, &QWebSocket::textMessageReceived,
@@ -85,6 +95,19 @@ CallEngine::CallEngine(QObject *parent)
             this, &CallEngine::sendAudioFrame, Qt::QueuedConnection);
     m_reconnectTimer.setSingleShot(true);
     connect(&m_reconnectTimer, &QTimer::timeout, this, &CallEngine::tryConnect);
+    m_connectTimer.setSingleShot(true);
+    m_connectTimer.setInterval(kConnectTimeoutMs);
+    connect(&m_connectTimer, &QTimer::timeout, this, &CallEngine::onConnectTimeout);
+    m_pingTimer.setInterval(kPingIntervalMs);
+    connect(&m_pingTimer, &QTimer::timeout, this, &CallEngine::sendKeepalivePing);
+    m_pongTimer.setSingleShot(true);
+    m_pongTimer.setInterval(kPongTimeoutMs);
+    connect(&m_pongTimer, &QTimer::timeout, this, &CallEngine::onPongTimeout);
+    connect(&m_ws, &QWebSocket::pong, this, [this](quint64, const QByteArray &) {
+        m_pongTimer.stop();
+        m_pingSentMs = 0;
+        emit connectionHealthy();
+    });
     // Poll both pipeline buses so errors become visible instead of silent.
     m_busPoll.setInterval(200);
     connect(&m_busPoll, &QTimer::timeout, this, &CallEngine::pollBus);
@@ -161,6 +184,7 @@ void CallEngine::disconnectFromServer()
 {
     m_wantConnected = false;
     m_reconnectTimer.stop();
+    m_connectTimer.stop();
     stopAudio();
     m_ws.close();
     setState(QStringLiteral("disconnected"));
@@ -171,6 +195,8 @@ void CallEngine::tryConnect()
     if (!m_wantConnected || m_url.isEmpty())
         return;
     setState(QStringLiteral("connecting"));
+    m_connectStartMs = QDateTime::currentMSecsSinceEpoch();
+    m_connectTimer.start();
     m_ws.open(QUrl(m_url));
 }
 
@@ -188,6 +214,11 @@ void CallEngine::onConnected()
 
 void CallEngine::onDisconnected()
 {
+    m_connectTimer.stop();
+    m_connectStartMs = 0;
+    m_pingTimer.stop();
+    m_pongTimer.stop();
+    m_pingSentMs = 0;
     stopAudio();
     const int code = int(m_ws.closeCode());
     if (code == 4001) {
@@ -220,6 +251,46 @@ void CallEngine::scheduleReconnect()
     m_reconnectTimer.start(ms);
 }
 
+void CallEngine::dropConnection(const char *why)
+{
+    qWarning() << "paniccall: dropping connection:" << why;
+    m_ws.abort();
+    // abort() emits disconnected() for an established socket, but not
+    // reliably for one still connecting. Make sure a retry is pending.
+    if (m_wantConnected && !m_reconnectTimer.isActive())
+        onDisconnected();
+}
+
+void CallEngine::checkConnection()
+{
+    if (!m_wantConnected)
+        return;
+    // QTimers stand still while the device sleeps, so the deadlines are
+    // re-checked against the wall clock here.
+    if (m_connectStartMs != 0) {
+        if (QDateTime::currentMSecsSinceEpoch() - m_connectStartMs < kConnectTimeoutMs)
+            return;                     // attempt still has time left
+        dropConnection("connection attempt outlived its deadline");
+    } else if (m_ws.state() == QAbstractSocket::ConnectedState) {
+        sendKeepalivePing();            // drops the link if the last one is overdue
+    }
+    if (m_reconnectTimer.isActive()) {  // broken: retry now, we are awake
+        m_reconnectTimer.stop();
+        m_backoffIdx = 0;
+        tryConnect();
+    }
+}
+
+void CallEngine::onConnectTimeout()
+{
+    dropConnection("no welcome from the relay in time");
+}
+
+void CallEngine::onPongTimeout()
+{
+    dropConnection("relay did not answer our ping");
+}
+
 void CallEngine::sendJson(const QVariantMap &obj)
 {
     const QJsonDocument doc(QJsonObject::fromVariantMap(obj));
@@ -236,6 +307,9 @@ void CallEngine::onTextMessage(const QString &msg)
 
     if (type == QLatin1String("welcome")) {
         m_backoffIdx = 0;                       // connection proven good
+        m_connectTimer.stop();
+        m_connectStartMs = 0;
+        m_pingTimer.start();
         m_selfName = o.value(QStringLiteral("you")).toString();
         m_peerName = o.value(QStringLiteral("peer")).toString();
         m_peerOnline = o.value(QStringLiteral("peer_online")).toBool();
@@ -244,6 +318,7 @@ void CallEngine::onTextMessage(const QString &msg)
         emit peerOnlineChanged();
         setError(QString());
         setState(QStringLiteral("idle"));
+        emit connectionHealthy();
     } else if (type == QLatin1String("peer_name")) {
         const QString n = o.value(QStringLiteral("name")).toString();
         if (!n.isEmpty() && n != m_peerName) {
@@ -390,9 +465,19 @@ void CallEngine::sendKeepalivePing()
 {
     if (m_ws.state() != QAbstractSocket::ConnectedState)
         return;
-    QVariantMap ping;
-    ping.insert(QStringLiteral("type"), QStringLiteral("ping"));
-    sendJson(ping);
+    // Protocol-level ping: the relay's websocket library always answers it
+    // with a pong (a JSON "ping" would simply be ignored).
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (m_pingSentMs != 0) {
+        // Timers stand still during suspend, so check the wall clock too:
+        // a ping from the previous wakeup that is still unanswered is dead.
+        if (now - m_pingSentMs >= kPongTimeoutMs)
+            onPongTimeout();
+        return;
+    }
+    m_pingSentMs = now;
+    m_ws.ping();
+    m_pongTimer.start();
 }
 
 // ---------------------------------------------------------------- audio ---

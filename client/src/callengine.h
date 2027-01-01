@@ -81,6 +81,8 @@ public:
     // App-level keepalive: tiny JSON frame to keep NAT/radio paths warm.
     // The server ignores unknown types by protocol rule.
     Q_INVOKABLE void sendKeepalivePing();
+    // For suspend wakeups: ping a live link, or retry a broken/stuck one now.
+    void checkConnection();
 
     // Daemon mode: on close 4003 (token taken over) keep reconnecting
     // instead of giving up. The daemon is the rightful owner of the
@@ -100,6 +102,7 @@ signals:
                               // type exists at all
     void lastErrorChanged();
     void incomingCall(const QString &from);
+    void connectionHealthy();   // welcome or pong received
     void textReceived(const QString &id, const QString &from, const QString &message);
     void textSent(const QString &id, bool queued);   // feedback for our own sendText()
     void textDelivered(const QString &id);   // the peer's client has processed our text
@@ -114,12 +117,15 @@ private slots:
     void onBinaryMessage(const QByteArray &msg);
     void sendAudioFrame(const QByteArray &frame);
     void tryConnect();
+    void onConnectTimeout();
+    void onPongTimeout();
     void pollBus();
 
 private:
     void setState(const QString &s);
     void setError(const QString &e);
     void scheduleReconnect();
+    void dropConnection(const char *why);
     bool startAudio();
     void stopAudio();
     void startRingtone();     // synthesized SID-style ring, plays on "ringing"
@@ -145,6 +151,11 @@ private:
     bool m_persistOnTakeover;
     int m_backoffIdx;
     QTimer      m_reconnectTimer; // single-shot; at most one pending reconnect
+    QTimer      m_connectTimer;   // single-shot; open() -> welcome deadline
+    QTimer      m_pingTimer;      // periodic liveness check while awake
+    QTimer      m_pongTimer;      // single-shot; ping -> pong deadline
+    qint64      m_connectStartMs; // wall clock of the pending attempt, 0 = none
+    qint64      m_pingSentMs;     // wall clock of the unanswered ping, 0 = none
 
     GstElement *m_sendPipe;
     GstElement *m_recvPipe;
