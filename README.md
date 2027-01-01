@@ -64,17 +64,25 @@ clear through the whole chain in testing — but:
   frame, and prototyping found it isn't a simple property tweak (see
   [docs/CLIENT.md](docs/CLIENT.md)). Choppy networks mid-call will still
   sound choppy.
-- **Background wake-up works, but is only proven on the emulator so
-  far.** A systemd daemon owns the connection and auto-answers with the
-  app closed (46 ms call setup in testing). Real-device behaviour —
-  surviving suspend, battery cost of the wakeups — is untested until
-  hardware arrives. See [docs/DAEMON.md](docs/DAEMON.md).
+- **Background wake-up works on a real Sailfish phone.** A systemd
+  daemon owns the connection and takes calls with the app closed; once
+  enabled, it starts by itself. Tested on a Jolla Phone (2026) running
+  Sailfish OS 5.2: it rings with the screen off, auto-answers while
+  locked, and comes back by itself after a reboot or a Wi-Fi switch.
+  Without auto-answer you have to unlock the phone before you can pick
+  up. Battery cost and overnight stability have not been measured yet.
+  See [docs/DAEMON.md](docs/DAEMON.md).
+- **Recovery after losing the network can take a few minutes.** On
+  Sailfish, a connection attempt is abandoned after 10 seconds and
+  retried. A link that dies silently while the phone sleeps is noticed
+  at the next wakeup, roughly every 2.5 minutes. Until then, calls do
+  not get through.
 - **Strict 1-on-1 pairs only.** One token talks to exactly one other token.
   A contacts model (one parent, multiple kids) is designed but not built.
 - **The protocol may change without mercy** between versions. It is
   versioned (`proto`), so mismatched clients fail loudly instead of weirdly.
-- Tested on the SailfishOS 5.0 emulator and, so far, exactly zero real
-  emergencies.
+- Tested on real Sailfish and Android phones and, so far, in exactly
+  zero real emergencies.
 - **Text messages are a nudge, not a chat.** The main screen offers one
   configurable canned message per device and no keyboard — deliberately,
   see the zero-cognitive-load philosophy above. Free text exists, but
@@ -228,14 +236,13 @@ Build instructions and the release process: [docs/ANDROID.md](docs/ANDROID.md).
 
 Roughly in order:
 
-1. **Background wake-up** — done on Android (boot receiver + a
-   two-mode foreground service, verified on real hardware; see
-   [docs/ANDROID.md](docs/ANDROID.md)). On Sailfish the skeleton is
-   built (see [docs/DAEMON.md](docs/DAEMON.md)): systemd daemon owns
-   the engine, UI auto-switches to a D-Bus remote control, KeepAlive
-   wired for device builds, metrics in the journal. Remaining there:
-   the real-device measuring campaign (suspend survival, battery cost),
-   once hardware arrives.
+1. **Background wake-up** — done on both platforms and verified on real
+   hardware. Android uses a boot receiver and a two-mode foreground
+   service (see [docs/ANDROID.md](docs/ANDROID.md)); Sailfish uses a
+   systemd daemon that owns the engine, with the UI as a D-Bus remote
+   control (see [docs/DAEMON.md](docs/DAEMON.md)). Remaining on
+   Sailfish: measuring battery cost and overnight stability, and
+   answering from the lock screen.
 2. **v2 contacts model** — one token per device, multiple peers per device,
    one button per contact on the caller side (proto 2).
 3. **Full jitter buffer** — clock-synced playback against the seq/
@@ -245,9 +252,10 @@ Roughly in order:
    jitter as expected -- needs real testing against a live pulsesink,
    not just a headless sandbox, before shipping. A small proven-safe
    start-of-call prebuffer is in place in the meantime.
-4. **Speaker routing (done on Android), reconnect indicator.**
-   Ringtone: done on Sailfish (synthesized SID-style arpeggio, see
-   [docs/CLIENT.md](docs/CLIENT.md)); Android still needs one.
+4. **Speaker routing on Sailfish (done on Android), reconnect
+   indicator.** Ringtones are done on both: Sailfish plays a synthesized
+   SID-style arpeggio (see [docs/CLIENT.md](docs/CLIENT.md)), Android
+   uses the phone's own ringtone.
 5. **Application-level encryption.**
 
 ## License
