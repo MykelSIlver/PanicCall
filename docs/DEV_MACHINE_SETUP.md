@@ -122,7 +122,10 @@ silently swallowed and causes a confusing "keystore password was
 incorrect" failure.) Without this file, `assembleRelease` still succeeds
 but produces an *unsigned* APK.
 
-## 2. VirtualBox
+## 2. VirtualBox (only for the Sailfish emulator)
+
+Skip this section if you build for a real phone: the build engine runs
+fine on Docker (see section 3). Only the emulator needs VirtualBox.
 
 ```bash
 omarchy pkg add virtualbox virtualbox-host-dkms
@@ -144,19 +147,79 @@ effect.**
 
 ## 3. Sailfish SDK
 
-Get the current Linux installer URL from
-`https://docs.sailfishos.org/Tools/Sailfish_SDK/` (don't reuse an old
-version number — verify with `curl -sI <url>` returns `200` before
-running anything downloaded). Run it interactively:
+Two build-engine backends are available. **Docker is the simpler one**
+and all you need for a real phone. Choose VirtualBox if you also want the
+emulator.
+
+Find the newest installer at
+`https://releases.sailfishos.org/sdk/installers/`. The docs page can lag
+behind: it still named 3.13.5 when 3.14.2 was out. Check the download
+against the `.md5` file next to it.
+
+### 3a. Docker (real phone)
+
+Verified with SDK 3.14.2 on Omarchy, January 2027.
+
+```bash
+omarchy pkg add docker docker-buildx libxcrypt-compat
+sudo systemctl start docker      # not enabled at boot by default
+groups | grep docker             # your user must be in the docker group
+```
+
+Install without the wizard. This accepts the SDK licences on your behalf:
+
+```bash
+chmod +x SailfishSDK-*-linux64-online.run
+QT_QPA_PLATFORM=minimal ./SailfishSDK-*-linux64-online.run --verbose \
+    non-interactive=1 accept-licenses=1 build-engine-type=docker
+```
+
+The workspace is your whole home directory, so the repo can live anywhere
+below it and the `~/testapp` pitfall further down does not apply.
+
+```bash
+export PATH="$HOME/SailfishOS/bin:$PATH"    # also add this to ~/.bashrc
+sfdk tools list                             # shows the exact target names
+sfdk config --global target=SailfishOS-<version>-aarch64
+cd client
+sfdk build                                  # the package lands in RPMS/
+```
+
+Pick the target that matches the phone's Sailfish OS version.
+
+**Pitfall:** every build rewrites `client/translations/*.ts` in a
+different order. Unless you changed any strings, undo that with
+`git restore client/translations`.
+
+### Installing on the phone
+
+On the phone, go to *Settings → Developer tools*, turn on *Developer mode*
+and *Remote connection*, and set a password. The same page shows the
+phone's IP address. SSH over Wi-Fi works; over USB it does not as long as
+the phone is in MTP mode.
+
+```bash
+ssh-copy-id defaultuser@<phone-ip>
+scp RPMS/<package>.rpm defaultuser@<phone-ip>:Downloads/paniccall.rpm
+ssh -t defaultuser@<phone-ip> \
+    "devel-su pkcon install-local /home/defaultuser/Downloads/paniccall.rpm"
+```
+
+`devel-su` asks for the password from *Developer tools*. Then enable the
+background daemon, see [DAEMON.md](DAEMON.md).
+
+### 3b. VirtualBox (emulator)
+
+Install VirtualBox first (section 2), then run the installer
+interactively:
 
 ```bash
 chmod +x SailfishSDK-*-linux64-online.run
 ./SailfishSDK-*-linux64-online.run
 ```
 
-In the wizard: choose the **VirtualBox** build-engine backend (unless you
-specifically want the Docker one), and select at least the `i486` build
-target (for the emulator) and `aarch64` (for real devices).
+In the wizard, choose the **VirtualBox** build-engine backend and select
+at least the `i486` build target (for the emulator).
 
 **Pitfall — the installer hardcodes a placeholder project folder.** By
 default the build engine's shared-source folder is wired to `~/testapp`,
@@ -212,6 +275,9 @@ sfdk deploy --sdk
 ```
 
 ## 4. Critical operational rule: never run VirtualBox and the Android emulator at the same time
+
+This only concerns the VirtualBox setup; the Docker build engine is not a
+virtual machine.
 
 On this class of machine, VirtualBox 7.x drives its VMs through the
 kernel's own `/dev/kvm` rather than a separate hypervisor mode — which is
