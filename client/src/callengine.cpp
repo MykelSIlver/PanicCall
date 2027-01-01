@@ -83,6 +83,8 @@ CallEngine::CallEngine(QObject *parent)
     // Cross-thread hop: GStreamer streaming thread -> Qt main thread.
     connect(this, &CallEngine::audioFrameCaptured,
             this, &CallEngine::sendAudioFrame, Qt::QueuedConnection);
+    m_reconnectTimer.setSingleShot(true);
+    connect(&m_reconnectTimer, &QTimer::timeout, this, &CallEngine::tryConnect);
     // Poll both pipeline buses so errors become visible instead of silent.
     m_busPoll.setInterval(200);
     connect(&m_busPoll, &QTimer::timeout, this, &CallEngine::pollBus);
@@ -147,12 +149,18 @@ void CallEngine::configure(const QString &url, const QString &token,
     m_wantConnected = true;
     m_backoffIdx = 0;
     m_ws.abort();               // drop any half-open attempt, then reconnect
+    // abort() on a live socket emits disconnected(), which schedules a
+    // reconnect. Cancel it: firing after the tryConnect() below it would
+    // open() over the healthy new connection and wedge the QWebSocket.
+    m_reconnectTimer.stop();
+    m_backoffIdx = 0;
     tryConnect();
 }
 
 void CallEngine::disconnectFromServer()
 {
     m_wantConnected = false;
+    m_reconnectTimer.stop();
     stopAudio();
     m_ws.close();
     setState(QStringLiteral("disconnected"));
@@ -209,7 +217,7 @@ void CallEngine::scheduleReconnect()
     const int ms = kBackoffMs[m_backoffIdx < n ? m_backoffIdx : n - 1];
     if (m_backoffIdx < n)
         ++m_backoffIdx;
-    QTimer::singleShot(ms, this, SLOT(tryConnect()));
+    m_reconnectTimer.start(ms);
 }
 
 void CallEngine::sendJson(const QVariantMap &obj)

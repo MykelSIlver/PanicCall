@@ -144,6 +144,7 @@ private:
     bool m_wantConnected;
     bool m_persistOnTakeover;
     int m_backoffIdx;
+    QTimer      m_reconnectTimer; // single-shot; at most one pending reconnect
 
     GstElement *m_sendPipe;
     GstElement *m_recvPipe;
