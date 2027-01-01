@@ -33,6 +33,10 @@ BuildRequires:  qt5-qttools-linguist
 # `sfdk tools exec <target> zypper se notification` /
 # `rpm -ql nemo-qml-plugin-notifications-qt5-devel`, not guessed.
 BuildRequires:  pkgconfig(nemonotifications-qt5)
+# Suspend wakeups on real devices. daemon.pro only compiles them in when the
+# package is present in the target, so without this entry a device build
+# silently loses them (same target-reset behaviour as described above).
+BuildRequires:  pkgconfig(keepalive)
 
 %description
 Walkie-talkie style panic call between two paired SailfishOS devices,
