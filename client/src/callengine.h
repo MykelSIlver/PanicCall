@@ -29,6 +29,8 @@
 
 #include "messagehistory.h"
 
+struct BlipStep { double freq; double volume; int ms; };
+
 class CallEngine : public QObject
 {
     Q_OBJECT
@@ -133,7 +135,9 @@ private:
     void advanceRingStep();   // timer-driven: steps freq/volume for the melody
     void playPresenceBlip(bool online);   // short one-shot chirp, no loop
     void playTextReceivedBlip();          // same mechanism, third melody
-    void advanceBlipStep();
+    void playBlip(const BlipStep *steps, int count);
+    void pollBlip();                      // timer-driven: tears down at EOS
+    void stopBlip();
     void sendJson(const QVariantMap &obj);
     static GstFlowReturn onNewSample(GstAppSink *sink, gpointer user);
 
@@ -172,13 +176,10 @@ private:
     bool        m_notifyPresence;
     bool        m_notifyTextReceived;
 
-    GstElement *m_blipPipe;     // short one-shot presence chirp (own pipe, no
-    GstElement *m_blipSrc;      // loop -- plays the online/offline chirp once
     MessageHistory m_history;
-    QTimer      m_blipTimer;    // then tears itself down)
-    int         m_blipStep;
-    enum class BlipKind { Online, Offline, TextReceived };
-    BlipKind    m_blipKind;      // which of the three chirp tables is playing
+    GstElement *m_blipPipe;     // one-shot chirp, rendered up front (own pipe)
+    QTimer      m_blipTimer;    // polls that pipe for EOS, then tears it down
+    QElapsedTimer m_blipClock;  // safety limit for the above
 };
 
 #endif // CALLENGINE_H

@@ -5,6 +5,7 @@
 #include <QJsonObject>
 #include <QUrl>
 #include <QUuid>
+#include <QVector>
 #include <QDebug>
 #include <cstring>
 
@@ -49,7 +50,9 @@ const int kRingSteps = sizeof(kRingMelody) / sizeof(kRingMelody[0]);
 // ringtone arpeggio, so they can never be confused with an incoming call.
 // Same {freq, volume, ms} shape as RingStep; kept as a separate BlipStep
 // name for clarity even though the fields match.
-struct BlipStep { double freq; double volume; int ms; };
+const int kBlipRate = 48000;
+const int kBlipLeadInMs = 200;   // silence while the speaker amp wakes up
+const int kBlipMaxMs = 5000;     // give up if the output never drains
 const BlipStep kOnlineBlip[]  = { {700, 0.4, 55}, {1000, 0.4, 70} };  // rising
 const BlipStep kOfflineBlip[] = { {1000, 0.4, 55}, {700, 0.4, 70} }; // falling
 // Two beeps at the SAME pitch, unlike the online/offline glides -- meant
@@ -78,9 +81,6 @@ CallEngine::CallEngine(QObject *parent)
     , m_notifyPresence(false)
     , m_notifyTextReceived(true)
     , m_blipPipe(nullptr)
-    , m_blipSrc(nullptr)
-    , m_blipStep(0)
-    , m_blipKind(BlipKind::Online)
 {
     m_connectStartMs = 0;
     m_pingSentMs = 0;
@@ -113,8 +113,8 @@ CallEngine::CallEngine(QObject *parent)
     connect(&m_busPoll, &QTimer::timeout, this, &CallEngine::pollBus);
     m_ringTimer.setSingleShot(true);
     connect(&m_ringTimer, &QTimer::timeout, this, &CallEngine::advanceRingStep);
-    m_blipTimer.setSingleShot(true);
-    connect(&m_blipTimer, &QTimer::timeout, this, &CallEngine::advanceBlipStep);
+    m_blipTimer.setInterval(100);
+    connect(&m_blipTimer, &QTimer::timeout, this, &CallEngine::pollBlip);
     connect(&m_history, &MessageHistory::entriesChanged, this, &CallEngine::historyChanged);
 }
 
@@ -123,11 +123,7 @@ CallEngine::~CallEngine()
     m_wantConnected = false;
     stopAudio();
     stopRingtone();
-    if (m_blipPipe) {
-        if (m_blipSrc) gst_object_unref(m_blipSrc);
-        gst_element_set_state(m_blipPipe, GST_STATE_NULL);
-        gst_object_unref(m_blipPipe);
-    }
+    stopBlip();
     m_ws.abort();
 }
 
@@ -676,104 +672,104 @@ void CallEngine::advanceRingStep()
     m_ringTimer.start(s.ms);
 }
 
-// ---------------------------------------------------------- presence blip ---
-// Short, one-shot "peer appeared / peer left" chirp -- opt-in, off by
-// default. Reuses the exact live-audiotestsrc + timer-step mechanism
-// proven for the ringtone, but with NO loop: advanceBlipStep() just calls
-// stopBlip() after the last table entry instead of wrapping to 0. That is
-// the only structural difference, so there is nothing new here to distrust.
+// ------------------------------------------------------------ short blips ---
+// One-shot chirps: peer online/offline (opt-in) and text received. Unlike
+// the ringtone these are rendered to PCM up front and ended with EOS, so
+// pulsesink plays them out in full. Stepping a live source on wall-clock
+// timers and then tearing it down was silent on a real phone: the whole
+// chirp lasted ~150 ms, less than a suspended audio output needs to start.
 void CallEngine::playPresenceBlip(bool online)
 {
-    if (m_blipPipe) {                            // a blip is already playing:
-        m_blipTimer.stop();                      // replace it rather than
-        if (m_blipSrc) gst_object_unref(m_blipSrc); // letting two overlap
-        gst_element_set_state(m_blipPipe, GST_STATE_NULL);
-        gst_object_unref(m_blipPipe);
-        m_blipPipe = nullptr;
-        m_blipSrc = nullptr;
-    }
-    GError *err = nullptr;
-    m_blipPipe = gst_parse_launch(
-        "audiotestsrc name=blip is-live=true wave=square volume=0.0"
-        " ! audioconvert ! audioresample ! pulsesink", &err);
-    if (!m_blipPipe || err) {
-        qWarning() << "paniccall: presence blip pipeline failed:"
-                   << (err ? err->message : "?");
-        g_clear_error(&err);
-        m_blipPipe = nullptr;
-        return;
-    }
-    m_blipSrc = gst_bin_get_by_name(GST_BIN(m_blipPipe), "blip");
-    m_blipKind = online ? BlipKind::Online : BlipKind::Offline;
-    m_blipStep = 0;
-    gst_element_set_state(m_blipPipe, GST_STATE_PLAYING);
-    advanceBlipStep();
+    if (online)
+        playBlip(kOnlineBlip, int(sizeof(kOnlineBlip) / sizeof(kOnlineBlip[0])));
+    else
+        playBlip(kOfflineBlip, int(sizeof(kOfflineBlip) / sizeof(kOfflineBlip[0])));
 }
 
 void CallEngine::playTextReceivedBlip()
 {
-    // Same one-shot mechanism as playPresenceBlip -- see the comment
-    // above advanceBlipStep()'s table dispatch. Kept as a separate entry
-    // point (rather than overloading playPresenceBlip's bool) mainly for
-    // readability at call sites.
-    if (m_blipPipe) {
-        m_blipTimer.stop();
-        if (m_blipSrc) gst_object_unref(m_blipSrc);
-        gst_element_set_state(m_blipPipe, GST_STATE_NULL);
-        gst_object_unref(m_blipPipe);
-        m_blipPipe = nullptr;
-        m_blipSrc = nullptr;
-    }
-    GError *err = nullptr;
-    m_blipPipe = gst_parse_launch(
-        "audiotestsrc name=blip is-live=true wave=square volume=0.0"
-        " ! audioconvert ! audioresample ! pulsesink", &err);
-    if (!m_blipPipe || err) {
-        qWarning() << "paniccall: text-received blip pipeline failed:"
-                   << (err ? err->message : "?");
-        g_clear_error(&err);
-        m_blipPipe = nullptr;
-        return;
-    }
-    m_blipSrc = gst_bin_get_by_name(GST_BIN(m_blipPipe), "blip");
-    m_blipKind = BlipKind::TextReceived;
-    m_blipStep = 0;
-    gst_element_set_state(m_blipPipe, GST_STATE_PLAYING);
-    advanceBlipStep();
+    playBlip(kTextReceivedBlip,
+             int(sizeof(kTextReceivedBlip) / sizeof(kTextReceivedBlip[0])));
 }
 
-void CallEngine::advanceBlipStep()
+void CallEngine::playBlip(const BlipStep *steps, int count)
 {
-    if (!m_blipSrc)
-        return;
-    const BlipStep *table = nullptr;
-    int len = 0;
-    switch (m_blipKind) {
-    case BlipKind::Online:
-        table = kOnlineBlip;
-        len = int(sizeof(kOnlineBlip) / sizeof(kOnlineBlip[0]));
-        break;
-    case BlipKind::Offline:
-        table = kOfflineBlip;
-        len = int(sizeof(kOfflineBlip) / sizeof(kOfflineBlip[0]));
-        break;
-    case BlipKind::TextReceived:
-        table = kTextReceivedBlip;
-        len = int(sizeof(kTextReceivedBlip) / sizeof(kTextReceivedBlip[0]));
-        break;
+    stopBlip();                     // replace a playing blip, never overlap
+
+    QVector<qint16> pcm(kBlipRate * kBlipLeadInMs / 1000, 0);
+    for (int i = 0; i < count; ++i) {
+        const int n = kBlipRate * steps[i].ms / 1000;
+        const qint16 amp = qint16(32767 * steps[i].volume);
+        for (int k = 0; k < n; ++k) {
+            const int half = int(2.0 * steps[i].freq * k / kBlipRate);
+            pcm.append((half & 1) ? qint16(-amp) : amp);
+        }
     }
-    if (m_blipStep >= len) {                     // done: tear down, no loop
-        gst_object_unref(m_blipSrc);
-        m_blipSrc = nullptr;
+
+    GError *err = nullptr;
+    m_blipPipe = gst_parse_launch(
+        "appsrc name=blip format=time"
+        " caps=audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=1"
+        " ! audioconvert ! audioresample ! pulsesink", &err);
+    if (!m_blipPipe || err) {
+        qWarning() << "paniccall: blip pipeline failed:"
+                   << (err ? err->message : "?");
+        g_clear_error(&err);
+        stopBlip();
+        return;
+    }
+    const gsize bytes = gsize(pcm.size()) * sizeof(qint16);
+    GstBuffer *buf = gst_buffer_new_allocate(nullptr, bytes, nullptr);
+    gst_buffer_fill(buf, 0, pcm.constData(), bytes);
+    GST_BUFFER_PTS(buf) = 0;
+    GST_BUFFER_DURATION(buf) = gst_util_uint64_scale(pcm.size(), GST_SECOND, kBlipRate);
+
+    gst_element_set_state(m_blipPipe, GST_STATE_PLAYING);
+    GstElement *src = gst_bin_get_by_name(GST_BIN(m_blipPipe), "blip");
+    gst_app_src_push_buffer(GST_APP_SRC(src), buf);   // takes ownership
+    gst_app_src_end_of_stream(GST_APP_SRC(src));
+    gst_object_unref(src);
+
+    m_blipClock.start();
+    m_blipTimer.start();
+}
+
+// Polls for the end of the blip: EOS arrives once pulsesink has drained.
+void CallEngine::pollBlip()
+{
+    if (!m_blipPipe) {
+        m_blipTimer.stop();
+        return;
+    }
+    GstBus *bus = gst_element_get_bus(m_blipPipe);
+    GstMessage *msg = gst_bus_pop_filtered(bus,
+            GstMessageType(GST_MESSAGE_EOS | GST_MESSAGE_ERROR));
+    gst_object_unref(bus);
+    bool done = m_blipClock.elapsed() > kBlipMaxMs;
+    if (done && !msg)
+        qWarning() << "paniccall: blip did not finish in time";
+    if (msg) {
+        if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR) {
+            GError *gerr = nullptr;
+            gst_message_parse_error(msg, &gerr, nullptr);
+            qWarning() << "paniccall: blip failed:" << (gerr ? gerr->message : "?");
+            g_clear_error(&gerr);
+        }
+        gst_message_unref(msg);
+        done = true;
+    }
+    if (done)
+        stopBlip();
+}
+
+void CallEngine::stopBlip()
+{
+    m_blipTimer.stop();
+    if (m_blipPipe) {
         gst_element_set_state(m_blipPipe, GST_STATE_NULL);
         gst_object_unref(m_blipPipe);
         m_blipPipe = nullptr;
-        return;
     }
-    const BlipStep &s = table[m_blipStep];
-    g_object_set(m_blipSrc, "freq", s.freq, "volume", s.volume, nullptr);
-    m_blipStep++;
-    m_blipTimer.start(s.ms);
 }
 
 // Runs on a GStreamer streaming thread — build the frame, hop to Qt thread.
